@@ -123,7 +123,7 @@ class Recording:
 
 
 class FrameGuard(ttk.Frame):
-    def __init__(self, root, ffmpeg, input_args, encoder):
+    def __init__(self, root, ffmpeg, input_args, encoder, capture_error=None):
         super().__init__(root, padding=24)
         self.root = root
         self.ffmpeg = ffmpeg
@@ -140,7 +140,7 @@ class FrameGuard(ttk.Frame):
         self.hotkey = WindowsHotkey() if sys.platform == "win32" else None
         if self.hotkey is not None:
             root.after(50, self.poll_hotkey)
-        self.status = tk.StringVar(value="準備錄影")
+        self.status = tk.StringVar(value=capture_error or "準備錄影或匯入影片")
         self.elapsed = tk.StringVar(value="00:00")
         self.pack(fill="both", expand=True)
 
@@ -151,6 +151,10 @@ class FrameGuard(ttk.Frame):
         row.pack(anchor="w", pady=12)
         self.start_button = ttk.Button(row, text="開始錄影", command=self.start)
         self.start_button.pack(side="left", padx=(0, 8))
+        if input_args is None:
+            self.start_button.state(["disabled"])
+        self.import_button = ttk.Button(self, text="匯入影片並自動找精華", command=self.import_video)
+        self.import_button.pack(anchor="w", pady=(0, 8))
         self.stop_button = ttk.Button(row, text="停止並儲存", command=self.stop, state="disabled")
         self.stop_button.pack(side="left", padx=(0, 8))
         self.mark_button = ttk.Button(row, text="標記精華", command=self.mark, state="disabled")
@@ -181,6 +185,7 @@ class FrameGuard(ttk.Frame):
         self.marks = []
         self.status.set("錄影中")
         self.start_button.state(["disabled"])
+        self.import_button.state(["disabled"])
         self.stop_button.state(["!disabled"])
         self.mark_button.state(["!disabled"])
         self.root.after(100, self.poll)
@@ -235,15 +240,24 @@ class FrameGuard(ttk.Frame):
             self.status.set("影片儲存失敗")
             messagebox.showerror("錄影失敗", str(error), parent=self.root)
         else:
-            if self.marks:
-                self.status.set("影片已儲存，正在剪輯精華…")
-                self.export = self.executor.submit(
-                    export_highlights, self.ffmpeg, recording.destination, sorted(self.marks)
-                )
-                self.root.after(100, self.poll_export)
-                return
-            self.status.set(f"已儲存：{recording.destination}")
+            self.begin_export(recording.destination, sorted(self.marks) or None)
+            return
         self.ready()
+
+    def import_video(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="選擇已錄好的遊戲影片",
+            filetypes=[("影片", "*.mp4 *.mkv *.mov *.webm *.avi"), ("所有檔案", "*")],
+        )
+        if path:
+            self.begin_export(Path(path))
+
+    def begin_export(self, source, marks=None):
+        self.start_button.state(["disabled"])
+        self.import_button.state(["disabled"])
+        self.status.set("正在分析影片並匯出候選精華…" if marks is None else "正在剪輯標記的精華…")
+        self.export = self.executor.submit(export_highlights, self.ffmpeg, source, marks)
+        self.root.after(100, self.poll_export)
 
     def poll_export(self):
         if not self.export.done():
@@ -252,15 +266,20 @@ class FrameGuard(ttk.Frame):
         try:
             directory = self.export.result()
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            self.status.set("原始影片已儲存，精華剪輯失敗")
+            self.status.set("精華處理失敗，原始影片仍保留")
             messagebox.showerror("精華剪輯失敗", str(error), parent=self.root)
         else:
-            self.status.set(f"精華與時間軸已儲存：{directory}")
+            if next(directory.glob("highlight-*.mp4"), None) is None:
+                self.status.set(f"沒有明顯的動態片段，已儲存分析時間軸：{directory}")
+            else:
+                self.status.set(f"精華與時間軸已儲存：{directory}")
         self.export = None
         self.ready()
 
     def ready(self):
-        self.start_button.state(["!disabled"])
+        if self.input_args is not None:
+            self.start_button.state(["!disabled"])
+        self.import_button.state(["!disabled"])
         if self.closing:
             self.close()
 
@@ -281,17 +300,20 @@ def main():
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise SystemExit("請先安裝 FFmpeg。")
+    capture_error = None
     try:
         input_args = capture_input(sys.platform, os.environ, ffmpeg)
     except (OSError, ValueError) as error:
-        raise SystemExit(str(error)) from error
+        input_args = None
+        capture_error = str(error)
     try:
         root = tk.Tk()
     except tk.TclError as error:
         raise SystemExit(f"無法開啟 FrameGuard 視窗：{error}") from error
     root.title("FrameGuard")
     root.minsize(440, 245)
-    FrameGuard(root, ffmpeg, input_args, choose_encoder(ffmpeg, sys.platform))
+    encoder = choose_encoder(ffmpeg, sys.platform) if input_args is not None else "libx264"
+    FrameGuard(root, ffmpeg, input_args, encoder, capture_error)
     root.mainloop()
 
 
