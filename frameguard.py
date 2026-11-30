@@ -1,9 +1,10 @@
-"""Record the current Linux X11 desktop to an MP4 file."""
+"""Record the current Windows or Linux X11 desktop to an MP4 file."""
 
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import tkinter as tk
@@ -11,8 +12,19 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 
+def capture_input(platform, environment):
+    if platform == "win32":
+        return ["-f", "gdigrab", "-framerate", "30", "-i", "desktop"]
+    if platform.startswith("linux"):
+        display = environment.get("DISPLAY")
+        if display and environment.get("XDG_SESSION_TYPE") != "wayland" and not environment.get("WAYLAND_DISPLAY"):
+            return ["-f", "x11grab", "-framerate", "30", "-i", display]
+        raise ValueError("Linux 版需要 X11 桌面工作階段。")
+    raise ValueError("FrameGuard 目前支援 Windows 和 Linux X11。")
+
+
 class Recording:
-    def __init__(self, ffmpeg, display, destination):
+    def __init__(self, ffmpeg, input_args, destination):
         self.destination = destination
         if os.path.lexists(destination):
             raise FileExistsError(f"檔案已存在：{destination}")
@@ -23,7 +35,7 @@ class Recording:
         self.log = Path(self.directory.name) / "ffmpeg.log"
         command = [
             ffmpeg, "-hide_banner", "-loglevel", "error",
-            "-f", "x11grab", "-framerate", "30", "-i", display,
+            *input_args,
             "-an", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(self.video),
@@ -33,6 +45,7 @@ class Recording:
                 self.process = subprocess.Popen(
                     command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     stderr=errors,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
         except OSError:
             self.directory.cleanup()
@@ -53,7 +66,10 @@ class Recording:
                 details = self.log.read_text(errors="replace").strip()
                 raise RuntimeError(details[-1800:] or "錄影程式意外結束。")
             # Publish only a finalized file, without overwriting an existing path.
-            os.link(self.video, self.destination)
+            if os.name == "nt":
+                os.rename(self.video, self.destination)
+            else:
+                os.link(self.video, self.destination)
         finally:
             try:
                 self.process.stdin.close()
@@ -63,11 +79,11 @@ class Recording:
 
 
 class FrameGuard(ttk.Frame):
-    def __init__(self, root, ffmpeg, display):
+    def __init__(self, root, ffmpeg, input_args):
         super().__init__(root, padding=24)
         self.root = root
         self.ffmpeg = ffmpeg
-        self.display = display
+        self.input_args = input_args
         self.recording = None
         self.stop_deadline = None
         self.timed_out = False
@@ -98,7 +114,7 @@ class FrameGuard(ttk.Frame):
         if not path:
             return
         try:
-            self.recording = Recording(self.ffmpeg, self.display, Path(path))
+            self.recording = Recording(self.ffmpeg, self.input_args, Path(path))
         except OSError as error:
             messagebox.showerror("無法開始錄影", str(error), parent=self.root)
             return
@@ -153,19 +169,20 @@ class FrameGuard(ttk.Frame):
 
 
 def main():
-    display = os.environ.get("DISPLAY")
-    if not display or os.environ.get("XDG_SESSION_TYPE") == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
-        raise SystemExit("FrameGuard 需要 Linux X11 桌面工作階段。")
+    try:
+        input_args = capture_input(sys.platform, os.environ)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise SystemExit("請先安裝 FFmpeg。")
     try:
         root = tk.Tk()
     except tk.TclError as error:
-        raise SystemExit(f"無法開啟 X11 視窗：{error}") from error
+        raise SystemExit(f"無法開啟 FrameGuard 視窗：{error}") from error
     root.title("FrameGuard")
     root.minsize(440, 245)
-    FrameGuard(root, ffmpeg, display)
+    FrameGuard(root, ffmpeg, input_args)
     root.mainloop()
 
 
