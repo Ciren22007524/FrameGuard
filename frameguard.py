@@ -1,6 +1,7 @@
-"""Record the current Windows or Linux X11 desktop to an MP4 file."""
+"""Record the current desktop to an MP4 file."""
 
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,11 +9,16 @@ import sys
 import tempfile
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from queue import Empty
 from tkinter import filedialog, messagebox, ttk
 
+from highlights import export_highlights
+from windows_hotkey import WindowsHotkey
 
-def capture_input(platform, environment):
+
+def capture_input(platform, environment, ffmpeg):
     if platform == "win32":
         return ["-f", "gdigrab", "-framerate", "30", "-i", "desktop"]
     if platform.startswith("linux"):
@@ -20,11 +26,44 @@ def capture_input(platform, environment):
         if display and environment.get("XDG_SESSION_TYPE") != "wayland" and not environment.get("WAYLAND_DISPLAY"):
             return ["-f", "x11grab", "-framerate", "30", "-i", display]
         raise ValueError("Linux 版需要 X11 桌面工作階段。")
-    raise ValueError("FrameGuard 目前支援 Windows 和 Linux X11。")
+    if platform == "darwin":
+        try:
+            result = subprocess.run([
+                ffmpeg, "-nostdin", "-hide_banner", "-f", "avfoundation",
+                "-list_devices", "true", "-i", "",
+            ], capture_output=True, text=True, errors="replace", timeout=10)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("macOS 螢幕來源偵測逾時。") from error
+        screens = re.findall(r"\[(\d+)\] Capture screen \d+\s*$", result.stderr, re.MULTILINE)
+        if screens:
+            return ["-f", "avfoundation", "-framerate", "30",
+                    "-capture_cursor", "1", "-i", f"{screens[0]}:none"]
+        raise ValueError(
+            "找不到 macOS 螢幕來源。請確認 FFmpeg 支援 AVFoundation，"
+            "並在系統設定允許啟動程式的終端機錄製螢幕。"
+        )
+    raise ValueError("FrameGuard 支援 Windows、macOS 和 Linux X11。")
+
+
+def choose_encoder(ffmpeg, platform):
+    if platform == "win32":
+        for encoder in ("h264_nvenc", "h264_qsv", "h264_amf"):
+            try:
+                result = subprocess.run([
+                    ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi",
+                    "-i", "color=size=1280x720:rate=30,format=nv12",
+                    "-frames:v", "1", "-c:v", encoder, "-f", "null", "-",
+                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            except subprocess.TimeoutExpired:
+                continue
+            if result.returncode == 0:
+                return encoder
+    return "libx264"
 
 
 class Recording:
-    def __init__(self, ffmpeg, input_args, destination):
+    def __init__(self, ffmpeg, input_args, destination, encoder):
         self.destination = destination
         if os.path.lexists(destination):
             raise FileExistsError(f"檔案已存在：{destination}")
@@ -33,11 +72,16 @@ class Recording:
         )
         self.video = Path(self.directory.name) / "recording.mp4"
         self.log = Path(self.directory.name) / "ffmpeg.log"
+        encoding = ["-c:v", encoder]
+        if encoder == "libx264":
+            encoding += ["-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p"]
+        else:
+            encoding += ["-b:v", "4M", "-pix_fmt", "nv12"]
         command = [
             ffmpeg, "-hide_banner", "-loglevel", "error",
             *input_args,
-            "-an", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-an", "-vf", "scale=w=-2:h=trunc(min(ih\\,720)/2)*2",
+            *encoding, "-maxrate", "5M", "-bufsize", "10M",
             "-movflags", "+faststart", str(self.video),
         ]
         try:
@@ -79,29 +123,41 @@ class Recording:
 
 
 class FrameGuard(ttk.Frame):
-    def __init__(self, root, ffmpeg, input_args):
+    def __init__(self, root, ffmpeg, input_args, encoder):
         super().__init__(root, padding=24)
         self.root = root
         self.ffmpeg = ffmpeg
+        self.encoder = encoder
         self.input_args = input_args
         self.recording = None
         self.stop_deadline = None
         self.timed_out = False
         self.closing = False
         self.started = 0
+        self.marks = []
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.export = None
+        self.hotkey = WindowsHotkey() if sys.platform == "win32" else None
+        if self.hotkey is not None:
+            root.after(50, self.poll_hotkey)
         self.status = tk.StringVar(value="準備錄影")
         self.elapsed = tk.StringVar(value="00:00")
         self.pack(fill="both", expand=True)
 
         ttk.Label(self, text="FrameGuard", font=("TkDefaultFont", 20, "bold")).pack(anchor="w")
-        ttk.Label(self, text="全螢幕錄影 · MP4 · 無音訊").pack(anchor="w", pady=(4, 12))
+        ttk.Label(self, text=f"最高 720p · 30 FPS · {encoder} · 無音訊").pack(anchor="w", pady=(4, 12))
         ttk.Label(self, textvariable=self.elapsed, font=("TkFixedFont", 20)).pack(anchor="w")
         row = ttk.Frame(self)
         row.pack(anchor="w", pady=12)
         self.start_button = ttk.Button(row, text="開始錄影", command=self.start)
         self.start_button.pack(side="left", padx=(0, 8))
         self.stop_button = ttk.Button(row, text="停止並儲存", command=self.stop, state="disabled")
-        self.stop_button.pack(side="left")
+        self.stop_button.pack(side="left", padx=(0, 8))
+        self.mark_button = ttk.Button(row, text="標記精華", command=self.mark, state="disabled")
+        self.mark_button.pack(side="left")
+        if self.hotkey is not None:
+            self.hotkey_label = ttk.Label(self, text="全域標記快捷鍵 Ctrl+Alt+F9")
+            self.hotkey_label.pack(anchor="w")
         ttk.Label(self, textvariable=self.status, wraplength=385).pack(anchor="w")
         root.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -114,7 +170,7 @@ class FrameGuard(ttk.Frame):
         if not path:
             return
         try:
-            self.recording = Recording(self.ffmpeg, self.input_args, Path(path))
+            self.recording = Recording(self.ffmpeg, self.input_args, Path(path), self.encoder)
         except OSError as error:
             messagebox.showerror("無法開始錄影", str(error), parent=self.root)
             return
@@ -122,16 +178,39 @@ class FrameGuard(ttk.Frame):
         self.stop_deadline = None
         self.timed_out = False
         self.elapsed.set("00:00")
+        self.marks = []
         self.status.set("錄影中")
         self.start_button.state(["disabled"])
         self.stop_button.state(["!disabled"])
+        self.mark_button.state(["!disabled"])
         self.root.after(100, self.poll)
+
+    def poll_hotkey(self):
+        try:
+            while True:
+                at = self.hotkey.events.get_nowait()
+                if at is None:
+                    self.hotkey_label.configure(text="快捷鍵已被占用，請使用標記按鈕")
+                else:
+                    self.mark(at)
+        except Empty:
+            pass
+        self.root.after(50, self.poll_hotkey)
+
+    def mark(self, at=None):
+        if self.recording is None or self.stop_deadline is not None:
+            return
+        offset = (time.monotonic() if at is None else at) - self.started
+        if offset >= 0:
+            self.marks.append(offset)
+            self.status.set(f"已標記 {len(self.marks)} 個精彩時刻")
 
     def stop(self):
         if self.stop_deadline is not None:
             return
         self.stop_deadline = time.monotonic() + 20
         self.stop_button.state(["disabled"])
+        self.mark_button.state(["disabled"])
         self.status.set("正在儲存影片…")
         self.recording.stop()
 
@@ -148,20 +227,50 @@ class FrameGuard(ttk.Frame):
             return
 
         recording, self.recording = self.recording, None
-        self.start_button.state(["!disabled"])
         self.stop_button.state(["disabled"])
+        self.mark_button.state(["disabled"])
         try:
             recording.finish(self.stop_deadline is not None, self.timed_out)
         except (OSError, RuntimeError) as error:
             self.status.set("影片儲存失敗")
             messagebox.showerror("錄影失敗", str(error), parent=self.root)
         else:
+            if self.marks:
+                self.status.set("影片已儲存，正在剪輯精華…")
+                self.export = self.executor.submit(
+                    export_highlights, self.ffmpeg, recording.destination, sorted(self.marks)
+                )
+                self.root.after(100, self.poll_export)
+                return
             self.status.set(f"已儲存：{recording.destination}")
+        self.ready()
+
+    def poll_export(self):
+        if not self.export.done():
+            self.root.after(100, self.poll_export)
+            return
+        try:
+            directory = self.export.result()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            self.status.set("原始影片已儲存，精華剪輯失敗")
+            messagebox.showerror("精華剪輯失敗", str(error), parent=self.root)
+        else:
+            self.status.set(f"精華與時間軸已儲存：{directory}")
+        self.export = None
+        self.ready()
+
+    def ready(self):
+        self.start_button.state(["!disabled"])
         if self.closing:
-            self.root.destroy()
+            self.close()
 
     def close(self):
-        if self.recording is None:
+        if self.export is not None:
+            self.closing = True
+        elif self.recording is None:
+            if self.hotkey is not None:
+                self.hotkey.closed.set()
+            self.executor.shutdown(wait=False)
             self.root.destroy()
         elif not self.closing:
             self.closing = True
@@ -169,20 +278,20 @@ class FrameGuard(ttk.Frame):
 
 
 def main():
-    try:
-        input_args = capture_input(sys.platform, os.environ)
-    except ValueError as error:
-        raise SystemExit(str(error)) from error
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise SystemExit("請先安裝 FFmpeg。")
+    try:
+        input_args = capture_input(sys.platform, os.environ, ffmpeg)
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error)) from error
     try:
         root = tk.Tk()
     except tk.TclError as error:
         raise SystemExit(f"無法開啟 FrameGuard 視窗：{error}") from error
     root.title("FrameGuard")
     root.minsize(440, 245)
-    FrameGuard(root, ffmpeg, input_args)
+    FrameGuard(root, ffmpeg, input_args, choose_encoder(ffmpeg, sys.platform))
     root.mainloop()
 
 
