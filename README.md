@@ -1,6 +1,6 @@
 # FrameGuard
 
-Windows 與 Linux X11 桌面錄影小工具。以每秒 30 幀錄製桌面畫面，輸出 H.264 MP4。第一版只錄製畫面。
+Windows、macOS 與 Linux X11 桌面錄影小工具。以每秒 30 幀錄製桌面畫面，輸出 H.264 MP4。第一版只錄製畫面。
 
 ## Windows
 
@@ -10,6 +10,17 @@ Windows 與 Linux X11 桌面錄影小工具。以每秒 30 幀錄製桌面畫面
 ffmpeg -version
 py -3 frameguard.py
 ```
+
+## macOS
+
+需要含 Tkinter 的 Python 3，以及支援 AVFoundation 和 `libx264` 的 FFmpeg。可使用 Python.org 的 Python 3 安裝程式，並以 Homebrew 安裝 FFmpeg：
+
+```sh
+brew install ffmpeg
+python3 frameguard.py
+```
+
+在「系統設定 → 隱私權與安全性」的螢幕錄製設定中，允許啟動 FrameGuard 的終端機錄製畫面。授權後重新開啟終端機再試。程式會使用偵測到的第一個螢幕。
 
 ## Linux X11
 
@@ -31,3 +42,11 @@ python3 frameguard.py
 2. 點選「停止並儲存」，等待視窗顯示儲存完成。錄影期間關閉視窗也會先儲存影片。
 
 錄影來源是程式執行所在的桌面。在自己的電腦啟動 FrameGuard，即可錄製自己的桌面。
+
+## 遊戲精華
+
+- 錄影上限為 720p、30 FPS，視訊峰值碼率設定為 5 Mbps。Windows 啟動時會試跑 NVIDIA NVENC、Intel Quick Sync、AMD AMF，選用第一個可用的編碼器，或回退到 CPU 編碼。
+- 錄影時按「標記精華」。Windows 可在遊戲中按 **Ctrl+Alt+F9**。若快捷鍵已被登記，視窗會顯示提示。
+- 停止錄影後，每個標記會匯出前 20 秒、後 10 秒的短片，並依實際片長裁切。需有隨 FFmpeg 提供的 `ffprobe`。若剪輯失敗，原始 MP4 仍會保留。
+- 輸出資料夾內的 `timeline.json` 使用秒為單位，包含原始影片名稱、長度、標記時間、剪輯起訖和對應短片檔名，可交給其他剪輯或 AI 工具使用。
+- Windows 使用桌面擷取。遊戲可先使用無邊框視窗模式。實際錄影負擔依遊戲與硬體而異。
