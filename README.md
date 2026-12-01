@@ -1,5 +1,7 @@
 # FrameGuard
 
+[![CI](https://github.com/Ciren22007524/FrameGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/Ciren22007524/FrameGuard/actions/workflows/ci.yml)
+
 Windows、macOS 與 Linux X11 桌面錄影小工具。以每秒 30 幀錄製桌面畫面，輸出 H.264 MP4。第一版只錄製畫面。
 
 ## Windows
@@ -56,3 +58,11 @@ python3 frameguard.py
 - 停止錄影後，每個標記會匯出前 20 秒、後 10 秒的短片，並依實際片長裁切。需有隨 FFmpeg 提供的 `ffprobe`。若剪輯失敗，原始 MP4 仍會保留。
 - 輸出資料夾內的 `timeline.json` 使用秒為單位，包含原始影片名稱、長度、標記時間、剪輯起訖和對應短片檔名，可交給其他剪輯或 AI 工具使用。
 - Windows 使用桌面擷取。遊戲可先使用無邊框視窗模式。實際錄影負擔依遊戲與硬體而異。
+
+## 測試
+
+```sh
+python3 -m unittest discover -s tests -t . -v
+```
+
+只用 Python 標準函式庫。測試涵蓋精華挑選規則（門檻、相隔 30 秒、最多五段、依時間排序）、手動標記的剪輯範圍與 `timeline.json`、剪輯失敗時不留下半成品資料夾，以及各平台的錄影來源設定。匯出測試需要 PATH 上有 FFmpeg 與 FFprobe，沒有時會略過；平台設定測試需要 Tkinter。GitHub Actions 在 Windows、macOS 與 Linux 上執行。
